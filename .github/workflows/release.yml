@@ -1,0 +1,53 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: Tag must match the version in winconverter.py
+        shell: pwsh
+        run: |
+          $version = python -c "import winconverter; print(winconverter.__version__)"
+          if ("v$version" -ne "${{ github.ref_name }}") {
+            throw "Tag ${{ github.ref_name }} but winconverter.py says $version. Update __version__ first."
+          }
+
+      - name: Install tools
+        run: |
+          choco install innosetup ffmpeg --no-progress -y
+          choco install libreoffice-fresh --no-progress -y
+          python -m pip install -r requirements.txt pyinstaller
+
+      - name: Build WinConverter.exe and WinConverter-Setup.exe
+        run: python build.py
+
+      - name: Test the built .exe (every sample)
+        run: python tests/exe_test.py
+
+      - name: Attach the installer to a draft release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag dist/WinConverter-Setup.exe --clobber
+          } else {
+            gh release create $tag dist/WinConverter-Setup.exe --draft --title "WinConverter $($tag.TrimStart('v'))" --notes "Release notes go here."
+          }

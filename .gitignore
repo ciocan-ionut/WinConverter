@@ -3,3 +3,6 @@ __pycache__/
 .venv/
 venv/
 tests/_out/
+tests/_out_exe/
+build/
+dist/

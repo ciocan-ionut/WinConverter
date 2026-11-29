@@ -17,8 +17,8 @@ report.docx  →  right-click  →  Convert to → PDF   →  report.pdf
 - Works entirely on your PC
 - Never overwrites: if `photo.jpg` already exists, you get `photo (1).jpg`
 - Select several files and convert them all at once
-- No admin rights needed; installs only for your user account
-- Small and customizable: one Python file, and you add a format by editing a list
+- One installer, no admin rights needed; installs only for your user account
+- Open source and easy to extend: you add a format by editing a list
 
 ## Supported formats
 
@@ -50,17 +50,20 @@ fit the new container, it falls back to a normal re-encode automatically.
 
 ## Install
 
-1. Download this repository (**Code → Download ZIP**) and extract it somewhere.
-2. Double-click **`install.bat`**.
-   - If Python, FFmpeg or an office suite is missing, it offers to install them with `winget`
-     (LibreOffice is offered only when Microsoft Office isn't installed).
-   - If Windows shows a SmartScreen warning, choose *More info → Run anyway* (the script is plain text: read it first if you like).
-3. Done. On Windows 11 the entry is under **Show more options** (or **Shift + right-click**).
+1. Download **[WinConverter-Setup.exe](https://github.com/ciocan-ionut/WinConverter/releases/latest/download/WinConverter-Setup.exe)**
+   (latest release, about 30 MB).
+2. Run it. No admin rights needed; nothing else to install first.
+   - Windows may show **"Windows protected your PC"**, because the installer isn't digitally signed. Click *More info → Run anyway*.
+   - The installer offers **FFmpeg** (audio/video) and, if you don't have Microsoft Office, **LibreOffice**
+     (documents). Untick them if you don't need those conversions.
+3. Done. Right-click a file → **Convert to**. On Windows 11 it's under **Show more options**
+   (or **Shift + right-click**).
 
-**Requirements:** Windows 10/11, Python 3.9+ (from python.org or winget; the Microsoft Store version can't
-add right-click menu entries), optionally FFmpeg and Microsoft Office or LibreOffice.
+**Requirements:** Windows 10/11 (64-bit).
 
-To uninstall, run **`uninstall.bat`**. It removes the menu entries and `%LOCALAPPDATA%\WinConverter`.
+**Installed Office, LibreOffice or FFmpeg later?** Start menu → WinConverter → *Update the right-click menu*.
+
+**Uninstall:** Settings → Apps → WinConverter.
 
 ## Notifications
 
@@ -69,6 +72,18 @@ If notifications are turned off in Windows, successful conversions are silent (t
 and errors are shown in a dialog box.
 
 A log of every conversion is kept in `%LOCALAPPDATA%\WinConverter\log.txt`.
+
+## For developers
+
+Run from a clone, without building the .exe (needs Python 3.9+ from python.org or winget; the Microsoft
+Store version can't add right-click menu entries):
+
+```
+git clone https://github.com/ciocan-ionut/WinConverter.git
+cd WinConverter
+install.bat          # installs the Python packages and the menu, pointing at your clone's code
+uninstall.bat        # removes it
+```
 
 ## Adding a format
 
@@ -89,9 +104,9 @@ Everything lives in [`winconverter.py`](winconverter.py):
 
 ## How it works
 
-`install.py` adds a cascading menu for each supported extension under
-`HKCU\Software\Classes\SystemFileAssociations\.<ext>\shell\WinConverter`. Each item runs
-`pythonw winconverter.py <format> "<file>"`. Images go through Pillow, audio and video through FFmpeg,
+The installer (or `install.py` for developers) adds a cascading menu for each supported extension under
+`HKCU\Software\Classes\SystemFileAssociations\.<ext>\shell\WinConverter` (see [`menu.py`](menu.py)).
+Each item runs `WinConverter.exe <format> "<file>"`. Images go through Pillow, audio and video through FFmpeg,
 PDFs through pypdfium2, and documents through Office (COM automation, invisible and read-only on the
 source file, with macros disabled) or LibreOffice (headless, with its own private profile). If Office or
 LibreOffice hangs on a hidden dialog, it is closed after 5 minutes and you get an error. Office files are converted one at a time and at most 2 audio/video files at once, so

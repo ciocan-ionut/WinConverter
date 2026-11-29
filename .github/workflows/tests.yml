@@ -50,10 +50,22 @@ jobs:
           python install.py uninstall
           if (Test-Path $key) { throw "menu entry for .png was not removed" }
 
+      - name: Build WinConverter.exe
+        if: matrix.libreoffice
+        run: |
+          python -m pip install pyinstaller
+          python build.py --no-setup
+
+      - name: Test the built .exe (every sample)
+        if: matrix.libreoffice
+        run: python tests/exe_test.py
+
       - name: Keep converted files if something failed
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: smoke-test-output-py${{ matrix.python }}
-          path: tests/_out
+          name: test-output-py${{ matrix.python }}
+          path: |
+            tests/_out
+            tests/_out_exe
           retention-days: 7

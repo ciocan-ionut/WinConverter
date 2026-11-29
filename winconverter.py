@@ -1,7 +1,9 @@
 """WinConverter - convert files from the Windows right-click menu.
 
-Usage:    pythonw winconverter.py <target_format> <file> [<file> ...]
-Example:  pythonw winconverter.py jpg "C:\\Photos\\a.png"
+Usage:    WinConverter.exe <target_format> <file> [<file> ...]
+          (or, from a clone: pythonw winconverter.py <target_format> <file> ...)
+Example:  WinConverter.exe jpg "C:\\Photos\\a.png"
+Menu:     WinConverter.exe --register / --unregister
 
 To add formats: edit the FORMAT TABLE below, then run install.bat again.
 """
@@ -19,7 +21,7 @@ import tempfile
 import time
 import traceback
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 APP_NAME = "WinConverter"
 APP_ID = "WinConverter.ContextMenu"
@@ -216,8 +218,12 @@ def office_app_installed(prog_id):
 
 
 def _importable(module):
-    import importlib.util
-    return importlib.util.find_spec(module) is not None
+    import importlib
+    try:  # a real import also works inside the PyInstaller .exe
+        importlib.import_module(module)
+        return True
+    except ImportError:
+        return False
 
 
 def engine_available(engine):
@@ -897,25 +903,50 @@ def is_slow(src, target):
     return bool(rows) and rows[0][0] in ("ffmpeg",) + OFFICE_ENGINES
 
 
+FROZEN = getattr(sys, "frozen", False)  # running as WinConverter.exe (PyInstaller)
+
+
+def exe_menu_setup(action):
+    """WinConverter.exe --register / --unregister (run by the installer)."""
+    import menu
+    if action == "--unregister":
+        menu.unregister()
+        return 0
+    icon = os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(sys.executable)), "icon.ico")
+    n_ext, n_conv = menu.register(f'"{sys.executable}"', icon, out=log)
+    log(f"menu registered: {n_ext} file types, {n_conv} conversions")
+    return 0
+
+
 def main():
-    if len(sys.argv) < 3:
+    args = sys.argv[1:]
+    if args and args[0] in ("--register", "--unregister"):
+        return exe_menu_setup(args[0])
+    if args and args[0] == "--version":
+        print(__version__)
+        return 0
+    if len(args) < 2:
         print(__doc__)
         return 2
-    target, files = sys.argv[1], sys.argv[2:]
+    quiet = os.environ.get("WINCONVERTER_QUIET") == "1"  # tests: no notifications
+    say = (lambda *a, **k: None) if quiet else notify
+    target, files = args[0], args[1:]
+    failed = 0
     for src in files:
         name = os.path.basename(src)
         if is_slow(src, target):
-            notify(f"Converting to {target.upper()}...", name)
+            say(f"Converting to {target.upper()}...", name)
         try:
             t0 = time.time()
             dst = convert(src, target)
             log(f"OK   {src} -> {dst} ({time.time() - t0:.1f}s)")
             where = dst if os.path.isdir(dst) else os.path.dirname(dst)
-            notify("Done", f"{name} -> {os.path.basename(dst)}", where)
+            say("Done", f"{name} -> {os.path.basename(dst)}", where)
         except Exception as e:
+            failed += 1
             log(f"FAIL {src} -> {target}: {e}\n{traceback.format_exc()}")
-            notify("Conversion failed", f"{name}: {error_text(e)}", error=True)
-    return 0
+            say("Conversion failed", f"{name}: {error_text(e)}", error=True)
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
