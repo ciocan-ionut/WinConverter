@@ -90,7 +90,18 @@ def uninstall_registry():
     delete_tree(hkcu, AUMID_KEY)
 
 
+def is_store_python():
+    """Microsoft Store Python writes the registry into a private copy that
+    Explorer never reads, so the menu would silently not appear."""
+    path = (sys.executable + sys.prefix).lower()
+    return "windowsapps" in path or "pythonsoftwarefoundation" in path
+
+
 def install():
+    if is_store_python():
+        sys.exit("Python from the Microsoft Store can't add right-click menu entries.\n"
+                 "Install Python from python.org (or: winget install Python.Python.3.13),\n"
+                 "then run install.bat again.")
     pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
     if not os.path.exists(pythonw):
         sys.exit(f"pythonw.exe not found next to {sys.executable}")

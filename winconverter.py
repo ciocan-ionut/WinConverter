@@ -5,6 +5,7 @@ Example:  pythonw winconverter.py jpg "C:\\Photos\\a.png"
 
 To add formats: edit the FORMAT TABLE below, then run install.bat again.
 """
+import contextlib
 import csv
 import glob
 import html
@@ -18,7 +19,7 @@ import tempfile
 import time
 import traceback
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 
 APP_NAME = "WinConverter"
 APP_ID = "WinConverter.ContextMenu"
@@ -122,9 +123,14 @@ def menu_label(ext, target):
     return target.upper()
 
 
+LOG_MAX_BYTES = 1_000_000
+
+
 def log(msg):
     try:
         os.makedirs(DATA_DIR, exist_ok=True)
+        if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) > LOG_MAX_BYTES:
+            os.replace(LOG_FILE, LOG_FILE[:-4] + ".old.txt")  # keep one previous log
         with open(LOG_FILE, "a", encoding="utf-8") as f:
             f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
     except OSError:
@@ -145,7 +151,8 @@ def unique_path(path):
 def notify(title, message, open_path=None, error=False):
     launch = ""
     if open_path:
-        uri = "file:///" + open_path.replace("\\", "/")
+        import pathlib
+        uri = pathlib.Path(open_path).as_uri()  # percent-encodes spaces, '#', '%', diacritics
         launch = f' activationType="protocol" launch="{html.escape(uri, quote=True)}"'
     xml = (
         f'<toast{launch}><visual><binding template="ToastGeneric">'
@@ -220,18 +227,30 @@ def engine_available(engine):
     }[engine]()
 
 
-class OfficeLock:
+MEDIA_SLOTS = 2
+
+
+class SlotLock:
+    """Lets at most `slots` conversions of one kind run at the same time
+    (Explorer starts one process per selected file)."""
+
+    def __init__(self, name, slots=1):
+        self.name, self.slots = name, slots
+
     def __enter__(self):
         import msvcrt
         os.makedirs(DATA_DIR, exist_ok=True)
-        self.f = open(os.path.join(DATA_DIR, "office.lock"), "a+")
         while True:
-            try:
-                self.f.seek(0)
-                msvcrt.locking(self.f.fileno(), msvcrt.LK_NBLCK, 1)
-                return self
-            except OSError:
-                time.sleep(0.5)
+            for i in range(self.slots):
+                f = open(os.path.join(DATA_DIR, f"{self.name}.{i}.lock"), "a+")
+                try:
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                    self.f = f
+                    return self
+                except OSError:
+                    f.close()
+            time.sleep(0.5)
 
     def __exit__(self, *a):
         import msvcrt
@@ -426,8 +445,12 @@ PPT_FMT = {"pdf": 32, "xps": 33, "pptx": 24, "ppt": 1, "ppsx": 28, "odp": 35}
 OFFICE_TIMEOUT = 300  # seconds; a hidden Office dialog would otherwise hang forever
 
 
+MSO_AUTOMATION_SECURITY_FORCE_DISABLE = 3  # never run macros in files we open
+
+
 class OfficeApp:
-    """Starts a private, invisible Office instance and kills it if it hangs."""
+    """Starts a private, invisible Office instance with macros disabled,
+    and kills it if it hangs."""
 
     def __init__(self, prog_id, exe):
         self.prog_id, self.exe = prog_id, exe
@@ -437,12 +460,24 @@ class OfficeApp:
                              capture_output=True, text=True, creationflags=NO_WINDOW).stdout
         return {int(line.split('","')[1]) for line in out.splitlines() if line.startswith('"')}
 
+    def _own_pid(self):
+        """Exact PID from the app's window handle (Excel, PowerPoint)."""
+        for attr in ("Hwnd", "HWND"):
+            try:
+                import win32process
+                return {win32process.GetWindowThreadProcessId(int(getattr(self.app, attr)))[1]}
+            except Exception:
+                continue
+        return None
+
     def __enter__(self):
         import threading
         import win32com.client
         before = self._pids()
         self.app = win32com.client.DispatchEx(self.prog_id)
-        self.new_pids = self._pids() - before
+        self.app.AutomationSecurity = MSO_AUTOMATION_SECURITY_FORCE_DISABLE
+        # Word has no window handle; fall back to "the instance that just appeared"
+        self.new_pids = self._own_pid() or (self._pids() - before)
         self.timer = threading.Timer(OFFICE_TIMEOUT, self._kill)
         self.timer.daemon = True
         self.timer.start()
@@ -487,13 +522,24 @@ def sniff_delimiter(text, default=","):
         return "\t" if "\t" in text.split("\n", 1)[0] else default
 
 
+def ansi_codepage():
+    """Windows' legacy 'ANSI' encoding, e.g. cp1250 on Romanian systems."""
+    try:
+        import ctypes
+        return f"cp{ctypes.windll.kernel32.GetACP()}"
+    except Exception:
+        return "cp1252"
+
+
 def read_text(path):
     with open(path, "rb") as f:
         raw = f.read()
-    for enc in ("utf-8-sig", "cp1252"):
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16")
+    for enc in ("utf-8-sig", ansi_codepage()):
         try:
             return raw.decode(enc)
-        except UnicodeDecodeError:
+        except (UnicodeDecodeError, LookupError):
             pass
     return raw.decode("latin-1")
 
@@ -673,9 +719,12 @@ def convert(src, target):
     fn = globals()[fn_name]
 
     if engine in OFFICE_ENGINES:
-        with OfficeLock():
-            result = fn(src, dst, target)
+        lock = SlotLock("office")
+    elif engine == "ffmpeg":
+        lock = SlotLock("media", MEDIA_SLOTS)
     else:
+        lock = contextlib.nullcontext()
+    with lock:
         result = fn(src, dst, target)
 
     out = result or dst

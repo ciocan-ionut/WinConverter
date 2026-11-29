@@ -8,21 +8,26 @@ echo ============================================
 echo.
 
 rem --- 1. Python -------------------------------------------------------------
+rem Python 3.9+, but not the Microsoft Store one (it can't write the right-click menu)
 set "PY="
-python -c "import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)" >nul 2>&1 && set "PY=python"
-if not defined PY (
-    py -3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)" >nul 2>&1 && set "PY=py -3"
-)
-if not defined PY (
-    echo Python 3.9+ was not found.
-    choice /c YN /m "Install Python 3.13 now with winget"
-    if errorlevel 2 goto :nopython
-    winget install -e --id Python.Python.3.13 --source winget --accept-package-agreements --accept-source-agreements
-    echo.
-    echo Python installed. Close this window and run install.bat again.
-    pause
-    exit /b 0
-)
+set "PYCHECK=import sys; p=(sys.executable+sys.prefix).lower(); sys.exit(0 if sys.version_info >= (3, 9) and 'windowsapps' not in p and 'pythonsoftwarefoundation' not in p else 1)"
+call :findpy
+if defined PY goto :pyok
+
+echo Python 3.9+ was not found.
+echo Note: Python from the Microsoft Store can't be used, it can't add right-click menu entries.
+choice /c YN /m "Install Python 3.13 now with winget"
+if errorlevel 2 goto :nopython
+winget install -e --id Python.Python.3.13 --source winget --accept-package-agreements --accept-source-agreements
+echo.
+rem this window's PATH is not refreshed yet, so look in the install folders directly
+call :findpy
+if defined PY goto :pyok
+echo Python was installed, but this window can't see it yet. Close it and run install.bat again.
+pause
+exit /b 1
+
+:pyok
 echo [ok] Python found: %PY%
 
 rem --- 2. FFmpeg (audio / video) -------------------------------------------
@@ -62,3 +67,12 @@ exit /b 0
 echo Install Python from https://www.python.org/downloads/ and run install.bat again.
 pause
 exit /b 1
+
+rem --- Find a usable (non-Store) Python: PATH first, then the standard install folders
+:findpy
+python -c "%PYCHECK%" >nul 2>&1 && set "PY=python" && exit /b 0
+py -3 -c "%PYCHECK%" >nul 2>&1 && set "PY=py -3" && exit /b 0
+for /d %%D in ("%LOCALAPPDATA%\Programs\Python\Python3*" "%ProgramFiles%\Python3*") do (
+    if exist "%%~D\python.exe" "%%~D\python.exe" -c "%PYCHECK%" >nul 2>&1 && set PY="%%~D\python.exe"
+)
+exit /b 0

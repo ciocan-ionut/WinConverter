@@ -48,7 +48,8 @@ fit the new container, it falls back to a normal re-encode automatically.
    - If Windows shows a SmartScreen warning, choose *More info → Run anyway* (the script is plain text: read it first if you like).
 3. Done. On Windows 11 the entry is under **Show more options** (or **Shift + right-click**).
 
-**Requirements:** Windows 10/11, Python 3.9+, optionally FFmpeg and Microsoft Office.
+**Requirements:** Windows 10/11, Python 3.9+ (from python.org or winget; the Microsoft Store version can't
+add right-click menu entries), optionally FFmpeg and Microsoft Office.
 
 To uninstall, run **`uninstall.bat`**. It removes the menu entries and `%LOCALAPPDATA%\WinConverter`.
 
@@ -80,7 +81,9 @@ Everything lives in [`winconverter.py`](winconverter.py):
 `HKCU\Software\Classes\SystemFileAssociations\.<ext>\shell\WinConverter`. Each item runs
 `pythonw winconverter.py <format> "<file>"`. Images go through Pillow, audio and video through FFmpeg,
 PDFs through pypdfium2, and documents through Office (COM automation, invisible and read-only on the
-source file). If Office hangs on a hidden dialog, it is closed after 5 minutes and you get an error.
+source file, with macros disabled). If Office hangs on a hidden dialog, it is closed after 5 minutes and
+you get an error. Office files are converted one at a time and at most 2 audio/video files at once, so
+selecting many files doesn't freeze the PC.
 
 ## Contributing
 
