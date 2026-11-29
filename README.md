@@ -1,5 +1,7 @@
 # WinConverter
 
+[![Tests](https://github.com/ciocan-ionut/WinConverter/actions/workflows/tests.yml/badge.svg)](https://github.com/ciocan-ionut/WinConverter/actions/workflows/tests.yml)
+
 **Convert files from the Windows right-click menu, 100% offline.**
 
 Right-click a file → **Convert to** → pick a format. The converted file appears right next to the original.
@@ -79,8 +81,11 @@ Everything lives in [`winconverter.py`](winconverter.py):
    - audio/video: an entry in `AUDIO_ARGS` / `VIDEO_ARGS` (FFmpeg arguments)
    - Office: an entry in `WORD_FMT` / `EXCEL_FMT` / `PPT_FMT` (the Office `SaveAs` format code)
    - data/text: a branch in `convert_data` / `convert_text`
-3. Run `python tests\smoke_test.py` to check every conversion.
-4. Run `install.bat` again to update the menu.
+3. If it's a new **input** format, add a small sample file of it to [`tests/samples`](tests/samples)
+   (e.g. `tests/samples/sample.psd`). The test fails if a format in the menu has no sample.
+4. Run `python tests\smoke_test.py psd` to test just your format, then `python tests\smoke_test.py`
+   to check every conversion.
+5. Run `install.bat` again to update the menu.
 
 ## How it works
 
@@ -95,7 +100,8 @@ selecting many files doesn't freeze the PC.
 ## Contributing
 
 Issues and pull requests are welcome, especially new formats. Please run `tests\smoke_test.py` before
-opening a PR.
+opening a PR. The same test also runs automatically on every pull request (Python 3.9 and 3.13, with
+LibreOffice; Office-only conversions can only be tested locally).
 
 ## License
 

@@ -1,0 +1,6 @@
+- name: Ana
+  roles: [admin, dev]
+  address:
+    city: Cluj
+- name: Ion
+  roles: [dev]

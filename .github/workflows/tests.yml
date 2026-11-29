@@ -1,0 +1,59 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  smoke-test:
+    name: Python ${{ matrix.python }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: "3.9"    # oldest version we support: everything except documents
+            libreoffice: false
+          - python: "3.13"   # current version: everything, documents through LibreOffice
+            libreoffice: true
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+
+      - name: Install FFmpeg
+        run: choco install ffmpeg --no-progress -y
+
+      - name: Install LibreOffice
+        if: matrix.libreoffice
+        run: choco install libreoffice-fresh --no-progress -y
+
+      - name: Install Python packages
+        run: python -m pip install -r requirements.txt
+
+      - name: Smoke test (every conversion)
+        run: python tests/smoke_test.py
+
+      - name: Install and uninstall the right-click menu
+        shell: pwsh
+        run: |
+          python install.py
+          $key = "HKCU:\Software\Classes\SystemFileAssociations\.png\shell\WinConverter"
+          if (-not (Test-Path $key)) { throw "menu entry for .png was not created" }
+          python install.py uninstall
+          if (Test-Path $key) { throw "menu entry for .png was not removed" }
+
+      - name: Keep converted files if something failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-test-output-py${{ matrix.python }}
+          path: tests/_out
+          retention-days: 7

@@ -1,0 +1,20 @@
+[
+  {
+    "name": "Ana",
+    "age": 30,
+    "address": {
+      "city": "Cluj"
+    },
+    "tags": [
+      "a",
+      "b"
+    ]
+  },
+  {
+    "name": "Ion",
+    "age": 25,
+    "address": {
+      "city": "Iași"
+    }
+  }
+]
