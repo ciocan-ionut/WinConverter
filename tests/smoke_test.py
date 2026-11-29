@@ -61,8 +61,8 @@ def make_samples():
                                      "| a | b |\n|---|---|\n| 1 | 2 |\n\n```\ncode()\n```\n"))
     samples.append(write("notes.txt", "Plain text.\n\nSecond paragraph with diacritics: ăîșțâ.\n"))
 
+    samples.append(write("doc.rtf", r"{\rtf1\ansi Hello \b world\b0 !\par\page Page two\par}"))
     if ch.engine_available("word"):
-        samples.append(write("doc.rtf", r"{\rtf1\ansi Hello \b world\b0 !\par\page Page two\par}"))
         ch.word_save(p("doc.rtf"), p("doc.pdf"), "pdf")
         samples.append("doc.pdf")
     elif ch.engine_available("pillow"):
@@ -96,23 +96,59 @@ def check_remux():
     return ok
 
 
+def check_passwords():
+    """Protected files must be rejected at once, not hang in a hidden prompt."""
+    import zipfile
+    with open(p("locked.docx"), "wb") as f:  # encrypted OOXML = OLE container instead of ZIP
+        f.write(ch.OLE_MAGIC + b"\0" * 504)
+    with zipfile.ZipFile(p("locked.odt"), "w") as z:
+        z.writestr("mimetype", "application/vnd.oasis.opendocument.text")
+        z.writestr("META-INF/manifest.xml", "<manifest><file-entry><encryption-data/></file-entry></manifest>")
+    results = []
+    for name in ("locked.docx", "locked.odt"):
+        t0 = time.time()
+        try:
+            ch.convert(p(name), "pdf")
+            ok = False
+        except ch.PasswordProtected:
+            ok = time.time() - t0 < 5
+        except ValueError:  # no document engine installed: nothing to check
+            continue
+        print(f"{'OK  ' if ok else 'FAIL'} {name:<11} -> pdf   rejected as password-protected")
+        results.append(ok)
+    return results
+
+
 def main():
     samples = make_samples()
     ok = fail = 0
+
+    def attempt(src, tgt, engine=None):
+        nonlocal ok, fail
+        label = f"{src:<11} -> {tgt:<5}" + (f" [{engine}]" if engine else "")
+        t0 = time.time()
+        try:
+            ch.convert(p(src), tgt, engine=engine)
+            print(f"OK   {label} {time.time() - t0:5.1f}s")
+            ok += 1
+        except Exception as e:
+            print(f"FAIL {label} {ch.error_text(e)}")
+            fail += 1
+
     for src in samples:
         for tgt in ch.targets_for(os.path.splitext(src)[1], available_only=True):
-            t0 = time.time()
-            try:
-                ch.convert(p(src), tgt)
-                print(f"OK   {src:<11} -> {tgt:<5} {time.time() - t0:5.1f}s")
-                ok += 1
-            except Exception as e:
-                print(f"FAIL {src:<11} -> {tgt:<5} {e}")
-                fail += 1
-    if check_remux():
-        ok += 1
-    else:
-        fail += 1
+            attempt(src, tgt)
+
+    # With Microsoft Office installed, LibreOffice is only a fallback: test it explicitly
+    if ch.engine_available("libreoffice") and any(ch.engine_available(e) for e in ("word", "excel", "powerpoint")):
+        for src in samples:
+            ext = os.path.splitext(src)[1][1:]
+            for tgt in ch.targets_for(ext, available_only=True):
+                if any(r[0] == "libreoffice" for r in ch.rows_for(ext, tgt)):
+                    attempt(src, tgt, engine="libreoffice")
+
+    for result in [check_remux()] + check_passwords():
+        ok, fail = (ok + 1, fail) if result else (ok, fail + 1)
     print(f"\n{ok} passed, {fail} failed")
     return 1 if fail else 0
 

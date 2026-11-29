@@ -19,7 +19,7 @@ import tempfile
 import time
 import traceback
 
-__version__ = "1.1.1"
+__version__ = "1.2.0"
 
 APP_NAME = "WinConverter"
 APP_ID = "WinConverter.ContextMenu"
@@ -66,12 +66,18 @@ CONVERSIONS = [
     ("python", "convert_data", DATA_IN, DATA_OUT),
     ("markdown", "convert_text", TEXT_IN, ["html"]),
     ("word", "convert_text", TEXT_IN, ["pdf", "docx"]),
+    # LibreOffice: used when Microsoft Office is missing or fails
+    ("libreoffice", "convert_libreoffice", WORD_IN, ["pdf", "docx", "doc", "odt", "rtf", "txt", "html"]),
+    ("libreoffice", "convert_libreoffice", EXCEL_IN, ["pdf", "xlsx", "xls", "ods", "csv"]),
+    ("libreoffice", "convert_libreoffice", PPT_IN, ["pdf", "pptx", "ppt", "odp"]),
+    ("libreoffice", "convert_text_libreoffice", TEXT_IN, ["pdf", "docx"]),
 ]
 
-# when two rows can do the same conversion, the faster engine wins (csv -> tsv)
+# when several rows can do the same conversion, the cheapest one is tried first
+# (csv -> tsv in Python, Office before LibreOffice); the others are fallbacks
 ENGINE_COST = {"python": 0, "markdown": 0, "pillow": 1, "pdfium": 1, "ffmpeg": 2,
-               "word": 3, "excel": 3, "powerpoint": 3}
-OFFICE_ENGINES = ("word", "excel", "powerpoint")
+               "word": 3, "excel": 3, "powerpoint": 3, "libreoffice": 4}
+OFFICE_ENGINES = ("word", "excel", "powerpoint", "libreoffice")
 
 SAME = {"jpeg": "jpg", "jfif": "jpg", "tif": "tiff", "heif": "heic", "mpeg": "mpg",
         "yml": "yaml", "markdown": "md"}
@@ -224,7 +230,17 @@ def engine_available(engine):
         "word": lambda: office_app_installed("Word.Application"),
         "excel": lambda: office_app_installed("Excel.Application"),
         "powerpoint": lambda: office_app_installed("PowerPoint.Application"),
+        "libreoffice": lambda: find_soffice() is not None,
     }[engine]()
+
+
+def find_soffice():
+    for path in (shutil.which("soffice"),
+                 os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "LibreOffice", "program", "soffice.exe"),
+                 os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), "LibreOffice", "program", "soffice.exe")):
+        if path and os.path.exists(path):
+            return path
+    return None
 
 
 MEDIA_SLOTS = 2
@@ -259,6 +275,60 @@ class SlotLock:
             msvcrt.locking(self.f.fileno(), msvcrt.LK_UNLCK, 1)
         finally:
             self.f.close()
+
+
+class PasswordProtected(Exception):
+    def __init__(self, src):
+        super().__init__(f"{os.path.basename(src)} is password-protected. "
+                         "Remove the password (or save an unprotected copy) and try again.")
+
+
+OOXML = {"docx", "xlsx", "xlsm", "pptx", "ppsx"}
+ODF = {"odt", "ods", "odp"}
+OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+DUMMY_PASSWORD = "winconverter-no-password"  # wrong on purpose: fail fast instead of a hidden prompt
+
+
+def is_password_protected(src):
+    """Detect encrypted Office files without opening them in Office."""
+    ext = _ext(src)
+    try:
+        with open(src, "rb") as f:
+            head = f.read(8)
+        if ext in OOXML:
+            # normal OOXML files are ZIPs; encrypted ones are wrapped in an OLE container
+            return head == OLE_MAGIC
+        if ext in ODF:
+            import zipfile
+            with zipfile.ZipFile(src) as z:
+                return b"encryption-data" in z.read("META-INF/manifest.xml")
+        if ext in ("xls", "doc") and head == OLE_MAGIC:
+            import olefile
+            with olefile.OleFileIO(src) as ole:
+                if ext == "doc" and ole.exists("WordDocument"):
+                    fib = ole.openstream("WordDocument").read(12)
+                    return bool(int.from_bytes(fib[10:12], "little") & 0x0100)  # FibBase.fEncrypted
+                for name in ("Workbook", "Book"):
+                    if ole.exists(name):
+                        data = ole.openstream(name).read(64 * 1024)
+                        pos = 0
+                        while pos + 4 <= len(data):  # BIFF records: type, length, body
+                            rtype = int.from_bytes(data[pos:pos + 2], "little")
+                            size = int.from_bytes(data[pos + 2:pos + 4], "little")
+                            if rtype == 0x002F:  # FILEPASS
+                                return True
+                            if rtype == 0x000A:  # EOF of the first substream
+                                break
+                            pos += 4 + size
+    except ImportError:
+        return False
+    except Exception as e:  # damaged file: let the converter report it
+        log(f"password check skipped for {src}: {e}")
+    return False
+
+
+def _password_error(e):
+    return "password" in str(e).lower()
 
 
 def folder_for(dst, suffix):
@@ -321,7 +391,12 @@ def convert_image(src, dst, target):
 def convert_pdf(src, dst, target):
     """PDF -> text, or one image per page (one file for a single page, else a folder)."""
     import pypdfium2 as pdfium
-    pdf = pdfium.PdfDocument(src)
+    try:
+        pdf = pdfium.PdfDocument(src)
+    except pdfium.PdfiumError as e:
+        if _password_error(e):
+            raise PasswordProtected(src) from None
+        raise
     try:
         n = len(pdf)
         if target == "txt":
@@ -454,6 +529,7 @@ class OfficeApp:
 
     def __init__(self, prog_id, exe):
         self.prog_id, self.exe = prog_id, exe
+        self.killed = False
 
     def _pids(self):
         out = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {self.exe}", "/FO", "CSV", "/NH"],
@@ -484,6 +560,7 @@ class OfficeApp:
         return self.app
 
     def _kill(self):
+        self.killed = True
         log(f"{self.exe} did not finish in {OFFICE_TIMEOUT}s, killing it")
         for pid in self.new_pids:
             subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True,
@@ -495,7 +572,8 @@ class OfficeApp:
             self.app.Quit()
         except Exception:
             pass
-        if self.timer.finished.is_set() and exc[0] is not None:
+        # timer.finished is also set by cancel(), so track the kill ourselves
+        if self.killed and exc[0] is not None:
             raise RuntimeError(f"{self.exe} stopped responding and was closed")
 
 
@@ -504,7 +582,8 @@ def word_save(src, dst, target):
         app.Visible = False
         app.DisplayAlerts = 0
         doc = app.Documents.Open(src, ConfirmConversions=False, ReadOnly=True,
-                                 AddToRecentFiles=False, Visible=False)
+                                 AddToRecentFiles=False, Visible=False,
+                                 PasswordDocument=DUMMY_PASSWORD)
         try:
             doc.SaveAs2(dst, FileFormat=WORD_FMT[target], AddToRecentFiles=False, Encoding=65001)
         finally:
@@ -590,7 +669,9 @@ def _excel_convert(app, src, dst, target, tmp):
 
 def convert_powerpoint(src, dst, target):
     with OfficeApp("PowerPoint.Application", "POWERPNT.EXE") as app:
-        pres = app.Presentations.Open(src, ReadOnly=True, Untitled=False, WithWindow=False)
+        # "file::password" syntax: a wrong password errors out instead of prompting
+        pres = app.Presentations.Open(f"{src}::{DUMMY_PASSWORD}", ReadOnly=True, Untitled=False,
+                                      WithWindow=False)
         try:
             if target in ("png", "jpg"):
                 out_dir = folder_for(dst, "slides")
@@ -599,6 +680,51 @@ def convert_powerpoint(src, dst, target):
             pres.SaveAs(dst, PPT_FMT[target])
         finally:
             pres.Close()
+
+
+# --convert-to filters where LibreOffice's default isn't what we want
+LO_FILTER = {
+    "txt": 'txt:Text (encoded):UTF8',
+    "csv": "csv:Text - txt - csv (StarCalc):44,34,76,1",  # comma, quote, UTF-8
+    "html": "html:HTML (StarWriter)",
+}
+
+
+def convert_libreoffice(src, dst, target):
+    soffice = find_soffice()
+    if not soffice:
+        raise RuntimeError("LibreOffice is not installed")
+    profile = os.path.join(DATA_DIR, "libreoffice-profile")  # private: never touches the user's own LibreOffice
+    tmp = tempfile.mkdtemp(prefix="winconverter-")
+    try:
+        cmd = [soffice, "--headless", "--norestore", "--nologo", "--nolockcheck",
+               "-env:UserInstallation=" + pathlib_uri(profile),
+               "--convert-to", LO_FILTER.get(target, target), "--outdir", tmp]
+        if _ext(src) in ("csv", "tsv"):
+            delim = sniff_delimiter(read_text(src), "\t" if _ext(src) == "tsv" else ",")
+            cmd.append(f"--infilter=CSV:{ord(delim)},34,76,1")
+        elif _ext(src) == "html":
+            cmd.append("--infilter=HTML (StarWriter)")  # open as a normal document, not a web page
+        proc = subprocess.Popen(cmd + [src], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                creationflags=NO_WINDOW)
+        try:
+            out, err = proc.communicate(timeout=OFFICE_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True,
+                           creationflags=NO_WINDOW)
+            raise RuntimeError("LibreOffice stopped responding and was closed")
+        produced = [f for f in os.listdir(tmp) if f.lower().endswith("." + target)]
+        if not produced:
+            msg = (err or out).decode("utf-8", "replace").strip().splitlines()
+            raise RuntimeError("LibreOffice: " + (msg[-1] if msg else "conversion failed"))
+        shutil.move(os.path.join(tmp, produced[0]), dst)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def pathlib_uri(path):
+    import pathlib
+    return pathlib.Path(path).as_uri()
 
 
 def _flatten(obj, prefix=""):
@@ -690,7 +816,7 @@ def text_to_html(src):
     return HTML_PAGE.format(title=title, body=body)
 
 
-def convert_text(src, dst, target):
+def convert_text(src, dst, target, save=None):
     page = text_to_html(src)
     if target == "html":
         with open(dst, "w", encoding="utf-8") as f:
@@ -701,23 +827,17 @@ def convert_text(src, dst, target):
         tmp_html = os.path.join(tmp, "page.html")
         with open(tmp_html, "w", encoding="utf-8") as f:
             f.write(page)
-        word_save(tmp_html, dst, target)
+        (save or word_save)(tmp_html, dst, target)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def convert(src, target):
-    """Convert one file; returns the output path (a file or a folder)."""
-    src = os.path.abspath(src)
-    target = target.lower()
-    ext = _ext(src)
-    rows = [r for r in rows_for(ext, target) if engine_available(r[0])]
-    if not rows:
-        raise ValueError(f".{ext} -> .{target} is not supported")
-    engine, fn_name, _, _ = rows[0]
-    dst = unique_path(f"{os.path.splitext(src)[0]}.{target}")
-    fn = globals()[fn_name]
+def convert_text_libreoffice(src, dst, target):
+    convert_text(src, dst, target, save=convert_libreoffice)
 
+
+def _run_row(row, src, dst, target):
+    engine, fn_name, _, _ = row
     if engine in OFFICE_ENGINES:
         lock = SlotLock("office")
     elif engine == "ffmpeg":
@@ -725,12 +845,51 @@ def convert(src, target):
     else:
         lock = contextlib.nullcontext()
     with lock:
-        result = fn(src, dst, target)
-
+        result = globals()[fn_name](src, dst, target)
     out = result or dst
     if not os.path.exists(out):
         raise RuntimeError("The output file was not created")
     return out
+
+
+def convert(src, target, engine=None):
+    """Convert one file; returns the output path (a file or a folder).
+    If an engine fails, the next one that can do the job is tried
+    (e.g. Microsoft Office, then LibreOffice). `engine` forces one engine."""
+    src = os.path.abspath(src)
+    target = target.lower()
+    ext = _ext(src)
+    rows = [r for r in rows_for(ext, target)
+            if (engine is None or r[0] == engine) and engine_available(r[0])]
+    if not rows:
+        raise ValueError(f".{ext} -> .{target} is not supported")
+    if is_password_protected(src):
+        raise PasswordProtected(src)
+
+    dst = unique_path(f"{os.path.splitext(src)[0]}.{target}")
+    first_error = None
+    for i, row in enumerate(rows):
+        try:
+            return _run_row(row, src, dst, target)
+        except PasswordProtected:
+            raise
+        except Exception as e:
+            if row[0] in OFFICE_ENGINES and _password_error(e):
+                raise PasswordProtected(src) from None
+            if os.path.isfile(dst):
+                os.remove(dst)
+            first_error = first_error or e
+            if i == len(rows) - 1:
+                raise first_error  # the preferred engine's error is usually the clearest
+            log(f"{row[0]} failed for {src} -> {target} ({error_text(e)}); trying {rows[i + 1][0]}")
+
+
+def error_text(e):
+    """Readable message, e.g. the text inside a COM error from Office."""
+    info = getattr(e, "excepinfo", None)
+    if info and len(info) > 2 and info[2]:
+        return " ".join(str(info[2]).split())
+    return str(e)
 
 
 def is_slow(src, target):
@@ -755,7 +914,7 @@ def main():
             notify("Done", f"{name} -> {os.path.basename(dst)}", where)
         except Exception as e:
             log(f"FAIL {src} -> {target}: {e}\n{traceback.format_exc()}")
-            notify("Conversion failed", f"{name}: {e}", error=True)
+            notify("Conversion failed", f"{name}: {error_text(e)}", error=True)
     return 0
 
 

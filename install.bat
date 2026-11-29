@@ -47,6 +47,25 @@ echo [ok] FFmpeg found
 
 :packages
 
+rem --- 2b. Documents: Microsoft Office, or LibreOffice as a free alternative -----
+reg query "HKCR\Word.Application\CLSID" >nul 2>&1 && goto :docsok
+if exist "%ProgramFiles%\LibreOffice\program\soffice.exe" goto :docsok
+if exist "%ProgramFiles(x86)%\LibreOffice\program\soffice.exe" goto :docsok
+echo.
+echo Neither Microsoft Office nor LibreOffice was found. One of them is needed for
+echo Word, Excel and PowerPoint conversions. LibreOffice is free (about 350 MB).
+choice /c YN /m "Install LibreOffice now with winget"
+if errorlevel 2 (
+    echo Skipping LibreOffice - document conversions will not be added.
+) else (
+    winget install -e --id TheDocumentFoundation.LibreOffice --source winget --accept-package-agreements --accept-source-agreements
+)
+goto :pypackages
+:docsok
+echo [ok] Microsoft Office or LibreOffice found
+
+:pypackages
+
 rem --- 3. Python packages --------------------------------------------------
 echo.
 echo Installing Python packages from requirements.txt...

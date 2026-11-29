@@ -33,6 +33,8 @@ ENGINES = {
     "pdfium": ("PDF -> images", "pip install pypdfium2"),
     "python": ("CSV / TSV / JSON", ""),
     "markdown": ("Markdown -> HTML", "pip install markdown"),
+    "libreoffice": ("documents with LibreOffice (when Office is missing or fails)",
+                    "winget install TheDocumentFoundation.LibreOffice"),
 }
 
 
