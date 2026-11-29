@@ -21,7 +21,7 @@ import tempfile
 import time
 import traceback
 
-__version__ = "1.3.0"
+__version__ = "1.3.1"
 
 APP_NAME = "WinConverter"
 APP_ID = "WinConverter.ContextMenu"
@@ -188,6 +188,11 @@ def notify(title, message, open_path=None, error=False):
 
 
 def find_ffmpeg(required=True, name="ffmpeg"):
+    # the installer puts its own copy next to WinConverter.exe
+    here = os.path.dirname(sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__))
+    private = os.path.join(here, "ffmpeg", f"{name}.exe")
+    if os.path.exists(private):
+        return private
     exe = shutil.which(name)
     if exe:
         return exe
@@ -204,7 +209,8 @@ def find_ffmpeg(required=True, name="ffmpeg"):
         if hits:
             return hits[0]
     if required:
-        raise RuntimeError("FFmpeg is not installed. Run: winget install Gyan.FFmpeg")
+        raise RuntimeError("FFmpeg is not installed. Run the WinConverter installer again, "
+                           "or: winget install Gyan.FFmpeg")
     return None
 
 
