@@ -5,16 +5,20 @@ Example:  pythonw winconverter.py jpg "C:\\Photos\\a.png"
 
 To add formats: edit the FORMAT TABLE below, then run install.bat again.
 """
+import csv
 import glob
 import html
+import io
+import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 APP_NAME = "WinConverter"
 APP_ID = "WinConverter.ContextMenu"
@@ -23,9 +27,9 @@ LOG_FILE = os.path.join(DATA_DIR, "log.txt")
 NO_WINDOW = 0x08000000  # CREATE_NO_WINDOW
 
 # ---------------------------------------------------------------------------
-# FORMAT TABLE: category -> (input extensions, output formats)
+# FORMAT TABLE
 # ---------------------------------------------------------------------------
-IMAGE_IN = ["png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "ico", "heic", "heif", "avif"]
+IMAGE_IN = ["png", "jpg", "jpeg", "jfif", "webp", "bmp", "gif", "tif", "tiff", "ico", "heic", "heif", "avif"]
 IMAGE_OUT = ["png", "jpg", "webp", "bmp", "gif", "tiff", "ico", "avif", "pdf"]
 
 AUDIO_IN = ["mp3", "wav", "flac", "ogg", "m4a", "aac", "wma", "opus", "aiff"]
@@ -35,25 +39,41 @@ VIDEO_IN = ["mp4", "mkv", "avi", "mov", "webm", "wmv", "flv", "m4v", "3gp", "mpg
 VIDEO_OUT = ["mp4", "mkv", "webm", "avi", "mov", "gif", "mp3", "wav", "m4a"]
 
 WORD_IN = ["docx", "doc", "odt", "rtf"]
-WORD_OUT = ["pdf", "docx", "doc", "odt", "rtf", "txt", "html"]
+WORD_OUT = ["pdf", "docx", "doc", "odt", "rtf", "txt", "html", "xps"]
 
-EXCEL_IN = ["xlsx", "xls", "ods", "csv"]
-EXCEL_OUT = ["pdf", "xlsx", "xls", "ods", "csv"]
+EXCEL_IN = ["xlsx", "xlsm", "xls", "ods", "csv", "tsv"]
+EXCEL_OUT = ["pdf", "xlsx", "xlsm", "xls", "ods", "csv", "tsv", "xps"]
 
-PPT_IN = ["pptx", "ppt", "odp"]
-PPT_OUT = ["pdf", "pptx", "ppt", "odp", "png"]
+PPT_IN = ["pptx", "ppt", "ppsx", "odp"]
+PPT_OUT = ["pdf", "pptx", "ppt", "ppsx", "odp", "png", "jpg", "xps"]
 
-CATEGORIES = {
-    "image": (IMAGE_IN, IMAGE_OUT),
-    "audio": (AUDIO_IN, AUDIO_OUT),
-    "video": (VIDEO_IN, VIDEO_OUT),
-    "word": (WORD_IN, WORD_OUT),
-    "excel": (EXCEL_IN, EXCEL_OUT),
-    "powerpoint": (PPT_IN, PPT_OUT),
-}
+DATA_IN = ["csv", "tsv", "json", "yaml", "yml"]
+DATA_OUT = ["json", "yaml", "csv", "tsv"]
 
-# extensions that are the same format (don't offer jpeg -> jpg)
-SAME = {"jpeg": "jpg", "tif": "tiff", "heif": "heic", "mpeg": "mpg"}
+TEXT_IN = ["md", "markdown", "txt"]
+
+# (engine, converter function, inputs, outputs). One extension can appear in
+# several rows (e.g. pdf -> docx through Word, pdf -> png through pdfium).
+CONVERSIONS = [
+    ("pillow", "convert_image", IMAGE_IN, IMAGE_OUT),
+    ("ffmpeg", "convert_media", AUDIO_IN, AUDIO_OUT),
+    ("ffmpeg", "convert_media", VIDEO_IN, VIDEO_OUT),
+    ("word", "convert_word", WORD_IN, WORD_OUT),
+    ("pdfium", "convert_pdf", ["pdf"], ["png", "jpg", "txt"]),
+    ("excel", "convert_excel", EXCEL_IN, EXCEL_OUT),
+    ("powerpoint", "convert_powerpoint", PPT_IN, PPT_OUT),
+    ("python", "convert_data", DATA_IN, DATA_OUT),
+    ("markdown", "convert_text", TEXT_IN, ["html"]),
+    ("word", "convert_text", TEXT_IN, ["pdf", "docx"]),
+]
+
+# when two rows can do the same conversion, the faster engine wins (csv -> tsv)
+ENGINE_COST = {"python": 0, "markdown": 0, "pillow": 1, "pdfium": 1, "ffmpeg": 2,
+               "word": 3, "excel": 3, "powerpoint": 3}
+OFFICE_ENGINES = ("word", "excel", "powerpoint")
+
+SAME = {"jpeg": "jpg", "jfif": "jpg", "tif": "tiff", "heif": "heic", "mpeg": "mpg",
+        "yml": "yaml", "markdown": "md"}
 
 
 def norm(ext):
@@ -61,28 +81,44 @@ def norm(ext):
     return SAME.get(ext, ext)
 
 
-def category_of(ext):
+def _ext(path):
+    return os.path.splitext(path)[1].lower().lstrip(".")
+
+
+def rows_for(ext, target):
     ext = ext.lower().lstrip(".")
-    for cat, (ins, _) in CATEGORIES.items():
-        if ext in ins:
-            return cat
-    return None
+    rows = [r for r in CONVERSIONS if ext in r[2] and target in r[3] and target != norm(ext)]
+    return sorted(rows, key=lambda r: ENGINE_COST[r[0]])
 
 
-def targets_for(ext):
-    """Formats an extension can be converted to (used by the installer)."""
-    cat = category_of(ext)
-    if not cat:
-        return []
-    return [t for t in CATEGORIES[cat][1] if t != norm(ext)]
+def all_input_exts():
+    seen = []
+    for row in CONVERSIONS:
+        seen += [e for e in row[2] if e not in seen]
+    return seen
+
+
+def targets_for(ext, available_only=False):
+    """Formats an extension can be converted to, in menu order."""
+    ext = ext.lower().lstrip(".")
+    out = []
+    for engine, _, ins, outs in CONVERSIONS:
+        if ext not in ins or (available_only and not engine_available(engine)):
+            continue
+        out += [t for t in outs if t != norm(ext) and t not in out]
+    return out
 
 
 def menu_label(ext, target):
-    cat = category_of(ext)
-    if cat == "powerpoint" and target == "png":
-        return "PNG (slides)"
-    if cat == "video" and target in ("mp3", "wav", "m4a"):
+    ext = ext.lower().lstrip(".")
+    if ext in PPT_IN and target in ("png", "jpg"):
+        return f"{target.upper()} (slides)"
+    if ext == "pdf" and target in ("png", "jpg"):
+        return f"{target.upper()} (pages)"
+    if ext in VIDEO_IN and target in AUDIO_OUT:
         return f"{target.upper()} (audio only)"
+    if ext == "pdf" and target == "txt":
+        return "TXT (text only)"
     return target.upper()
 
 
@@ -136,18 +172,18 @@ def notify(title, message, open_path=None, error=False):
         log(f"notify failed: {e}")
 
 
-def find_ffmpeg(required=True):
-    exe = shutil.which("ffmpeg")
+def find_ffmpeg(required=True, name="ffmpeg"):
+    exe = shutil.which(name)
     if exe:
         return exe
     # Explorer may keep the old PATH until you sign out; look where winget puts it
     local = os.environ.get("LOCALAPPDATA", "")
     for pattern in (
-        os.path.join(local, "Microsoft", "WinGet", "Links", "ffmpeg.exe"),
-        os.path.join(local, "Microsoft", "WinGet", "Packages", "*FFmpeg*", "*", "bin", "ffmpeg.exe"),
-        r"C:\ProgramData\chocolatey\bin\ffmpeg.exe",
-        os.path.join(os.path.expanduser("~"), "scoop", "shims", "ffmpeg.exe"),
-        r"C:\ffmpeg\bin\ffmpeg.exe",
+        os.path.join(local, "Microsoft", "WinGet", "Links", f"{name}.exe"),
+        os.path.join(local, "Microsoft", "WinGet", "Packages", "*FFmpeg*", "*", "bin", f"{name}.exe"),
+        rf"C:\ProgramData\chocolatey\bin\{name}.exe",
+        os.path.join(os.path.expanduser("~"), "scoop", "shims", f"{name}.exe"),
+        rf"C:\ffmpeg\bin\{name}.exe",
     ):
         hits = glob.glob(pattern)
         if hits:
@@ -166,16 +202,22 @@ def office_app_installed(prog_id):
         return False
 
 
-OFFICE_PROGID = {"word": "Word.Application", "excel": "Excel.Application",
-                 "powerpoint": "PowerPoint.Application"}
+def _importable(module):
+    import importlib.util
+    return importlib.util.find_spec(module) is not None
 
 
-def category_available(cat):
-    if cat == "image":
-        return True
-    if cat in ("audio", "video"):
-        return find_ffmpeg(required=False) is not None
-    return office_app_installed(OFFICE_PROGID[cat])
+def engine_available(engine):
+    return {
+        "pillow": lambda: _importable("PIL"),
+        "python": lambda: True,
+        "markdown": lambda: _importable("markdown"),
+        "pdfium": lambda: _importable("pypdfium2"),
+        "ffmpeg": lambda: find_ffmpeg(required=False) is not None,
+        "word": lambda: office_app_installed("Word.Application"),
+        "excel": lambda: office_app_installed("Excel.Application"),
+        "powerpoint": lambda: office_app_installed("PowerPoint.Application"),
+    }[engine]()
 
 
 class OfficeLock:
@@ -198,6 +240,11 @@ class OfficeLock:
             msvcrt.locking(self.f.fileno(), msvcrt.LK_UNLCK, 1)
         finally:
             self.f.close()
+
+
+def folder_for(dst, suffix):
+    """report.pdf -> 'report - pages' folder next to it (never overwrites)."""
+    return unique_path(os.path.splitext(dst)[0] + f" - {suffix}")
 
 
 def convert_image(src, dst, target):
@@ -252,6 +299,34 @@ def convert_image(src, dst, target):
         img.save(dst, target.upper(), optimize=True)
 
 
+def convert_pdf(src, dst, target):
+    """PDF -> text, or one image per page (one file for a single page, else a folder)."""
+    import pypdfium2 as pdfium
+    pdf = pdfium.PdfDocument(src)
+    try:
+        n = len(pdf)
+        if target == "txt":
+            with open(dst, "w", encoding="utf-8") as f:
+                for i in range(n):
+                    if i:
+                        f.write("\n\n")
+                    f.write(pdf[i].get_textpage().get_text_range().replace("\r\n", "\n"))
+            return dst
+        out_dir = None if n == 1 else folder_for(dst, "pages")
+        if out_dir:
+            os.makedirs(out_dir)
+        for i in range(n):
+            img = pdf[i].render(scale=150 / 72).to_pil()  # 150 DPI
+            path = dst if n == 1 else os.path.join(out_dir, f"page-{i + 1:0{len(str(n))}d}.{target}")
+            if target == "jpg":
+                img.convert("RGB").save(path, "JPEG", quality=90)
+            else:
+                img.save(path, "PNG", optimize=True)
+        return out_dir or dst
+    finally:
+        pdf.close()
+
+
 AUDIO_ARGS = {
     "mp3": ["-c:a", "libmp3lame", "-q:a", "2"],
     "wav": ["-c:a", "pcm_s16le"],
@@ -273,102 +348,345 @@ VIDEO_ARGS = {
             "-an", "-loop", "0"],
 }
 
+# Codecs a container can hold as-is, so we can copy the streams instead of
+# re-encoding (e.g. OBS recordings: MKV with H.264 + AAC -> MP4 in seconds).
+REMUX_OK = {
+    "mp4": ({"h264", "hevc", "av1"}, {"aac", "mp3", "ac3", "eac3"}),
+    "mov": ({"h264", "hevc", "prores"}, {"aac", "mp3", "pcm_s16le", "pcm_s24le"}),
+    "mkv": ({"h264", "hevc", "av1", "vp8", "vp9", "mpeg4", "mpeg2video"},
+            {"aac", "mp3", "ac3", "eac3", "opus", "vorbis", "flac", "pcm_s16le", "pcm_s24le"}),
+}
+
+
+def _run_ffmpeg(args):
+    p = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       creationflags=NO_WINDOW)
+    return p.returncode, p.stderr
+
+
+def probe_codecs(src):
+    ffprobe = find_ffmpeg(required=False, name="ffprobe")
+    if not ffprobe:
+        return None
+    p = subprocess.run([ffprobe, "-v", "error", "-show_entries", "stream=codec_type,codec_name",
+                        "-of", "json", src], capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", creationflags=NO_WINDOW)
+    if p.returncode != 0:
+        return None
+    streams = json.loads(p.stdout or "{}").get("streams", [])
+    video = {s["codec_name"] for s in streams if s.get("codec_type") == "video"}
+    audio = {s["codec_name"] for s in streams if s.get("codec_type") == "audio"}
+    return video, audio
+
+
+def try_remux(ffmpeg, src, dst, target):
+    """Copy streams into the new container without re-encoding, if possible."""
+    if target not in REMUX_OK or _ext(src) not in VIDEO_IN:
+        return False
+    codecs = probe_codecs(src)
+    if not codecs or not codecs[0]:
+        return False
+    video, audio = codecs
+    ok_v, ok_a = REMUX_OK[target]
+    if not video <= ok_v or not audio <= ok_a:
+        return False
+    args = [ffmpeg, "-hide_banner", "-loglevel", "error", "-n", "-i", src,
+            "-map", "0:v", "-map", "0:a?", "-map_metadata", "0", "-c", "copy"]
+    if target == "mp4":
+        args += ["-movflags", "+faststart"]
+    if "hevc" in video and target in ("mp4", "mov"):
+        args += ["-tag:v", "hvc1"]  # so Windows/Apple players recognise HEVC
+    code, err = _run_ffmpeg(args + [dst])
+    if code != 0:
+        log(f"remux failed, re-encoding instead: {err.strip()[-300:]}")
+        if os.path.exists(dst):
+            os.remove(dst)
+        return False
+    return True
+
 
 def convert_media(src, dst, target):
     ffmpeg = find_ffmpeg()
+    if try_remux(ffmpeg, src, dst, target):
+        return
     args = VIDEO_ARGS[target] if target in VIDEO_ARGS else ["-vn"] + AUDIO_ARGS[target]
-    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-n", "-i", src, "-map_metadata", "0"] + args + [dst]
-    p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                       creationflags=NO_WINDOW)
-    if p.returncode != 0:
+    code, err = _run_ffmpeg([ffmpeg, "-hide_banner", "-loglevel", "error", "-n", "-i", src,
+                             "-map_metadata", "0"] + args + [dst])
+    if code != 0:
         if os.path.exists(dst):
             os.remove(dst)
-        raise RuntimeError("FFmpeg: " + (p.stderr.strip().splitlines() or ["unknown error"])[-1])
+        raise RuntimeError("FFmpeg: " + (err.strip().splitlines() or ["unknown error"])[-1])
 
 
-# Office SaveAs format codes (WdSaveFormat / XlFileFormat / PpSaveAsFileType)
-WORD_FMT = {"pdf": 17, "docx": 16, "doc": 0, "odt": 23, "rtf": 6, "txt": 7, "html": 10}
-EXCEL_FMT = {"xlsx": 51, "xls": 56, "ods": 60, "csv": 62}
-PPT_FMT = {"pdf": 32, "pptx": 24, "ppt": 1, "odp": 35}
+WORD_FMT = {"pdf": 17, "xps": 18, "docx": 16, "doc": 0, "odt": 23, "rtf": 6, "txt": 7, "html": 10}
+EXCEL_FMT = {"xlsx": 51, "xlsm": 52, "xls": 56, "ods": 60, "csv": 62}
+PPT_FMT = {"pdf": 32, "xps": 33, "pptx": 24, "ppt": 1, "ppsx": 28, "odp": 35}
+
+
+OFFICE_TIMEOUT = 300  # seconds; a hidden Office dialog would otherwise hang forever
+
+
+class OfficeApp:
+    """Starts a private, invisible Office instance and kills it if it hangs."""
+
+    def __init__(self, prog_id, exe):
+        self.prog_id, self.exe = prog_id, exe
+
+    def _pids(self):
+        out = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {self.exe}", "/FO", "CSV", "/NH"],
+                             capture_output=True, text=True, creationflags=NO_WINDOW).stdout
+        return {int(line.split('","')[1]) for line in out.splitlines() if line.startswith('"')}
+
+    def __enter__(self):
+        import threading
+        import win32com.client
+        before = self._pids()
+        self.app = win32com.client.DispatchEx(self.prog_id)
+        self.new_pids = self._pids() - before
+        self.timer = threading.Timer(OFFICE_TIMEOUT, self._kill)
+        self.timer.daemon = True
+        self.timer.start()
+        return self.app
+
+    def _kill(self):
+        log(f"{self.exe} did not finish in {OFFICE_TIMEOUT}s, killing it")
+        for pid in self.new_pids:
+            subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True,
+                           creationflags=NO_WINDOW)
+
+    def __exit__(self, *exc):
+        self.timer.cancel()
+        try:
+            self.app.Quit()
+        except Exception:
+            pass
+        if self.timer.finished.is_set() and exc[0] is not None:
+            raise RuntimeError(f"{self.exe} stopped responding and was closed")
+
+
+def word_save(src, dst, target):
+    with OfficeApp("Word.Application", "WINWORD.EXE") as app:
+        app.Visible = False
+        app.DisplayAlerts = 0
+        doc = app.Documents.Open(src, ConfirmConversions=False, ReadOnly=True,
+                                 AddToRecentFiles=False, Visible=False)
+        try:
+            doc.SaveAs2(dst, FileFormat=WORD_FMT[target], AddToRecentFiles=False, Encoding=65001)
+        finally:
+            doc.Close(SaveChanges=0)
 
 
 def convert_word(src, dst, target):
-    import win32com.client
-    app = win32com.client.DispatchEx("Word.Application")
-    app.Visible = False
-    app.DisplayAlerts = 0
+    word_save(src, dst, target)
+
+
+def sniff_delimiter(text, default=","):
     try:
-        doc = app.Documents.Open(src, ConfirmConversions=False, ReadOnly=True, AddToRecentFiles=False)
+        return csv.Sniffer().sniff(text[:20000], delimiters=",;\t|").delimiter
+    except csv.Error:
+        return "\t" if "\t" in text.split("\n", 1)[0] else default
+
+
+def read_text(path):
+    with open(path, "rb") as f:
+        raw = f.read()
+    for enc in ("utf-8-sig", "cp1252"):
         try:
-            doc.SaveAs2(dst, FileFormat=WORD_FMT[target], AddToRecentFiles=False)
-        finally:
-            doc.Close(SaveChanges=0)
-    finally:
-        app.Quit()
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            pass
+    return raw.decode("latin-1")
 
 
 def convert_excel(src, dst, target):
-    import win32com.client
-    app = win32com.client.DispatchEx("Excel.Application")
+    tmp = tempfile.mkdtemp(prefix="winconverter-")
+    with OfficeApp("Excel.Application", "EXCEL.EXE") as app:
+        try:
+            _excel_convert(app, src, dst, target, tmp)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _excel_convert(app, src, dst, target, tmp):
     app.Visible = False
     app.DisplayAlerts = False
-    try:
+    if _ext(src) in ("csv", "tsv"):
+        # Excel ignores the delimiter for *.csv files, so open a .txt copy
+        # with the delimiter we detected (handles ';' CSVs from EU locales).
+        text = read_text(src)
+        delim = sniff_delimiter(text, "\t" if _ext(src) == "tsv" else ",")
+        txt = os.path.join(tmp, "data.txt")
+        with open(txt, "w", encoding="utf-8") as f:
+            f.write(text)
+        opts = {"Tab": delim == "\t", "Semicolon": delim == ";", "Comma": delim == ","}
+        if delim == "|":
+            opts.update(Other=True, OtherChar="|")
+        app.Workbooks.OpenText(txt, Origin=65001, StartRow=1, DataType=1, TextQualifier=1,
+                               ConsecutiveDelimiter=False, Space=False, **opts)
+        wb = app.ActiveWorkbook
+    else:
         wb = app.Workbooks.Open(src, ReadOnly=True, AddToMru=False)
-        try:
-            if target == "pdf":
-                wb.ExportAsFixedFormat(0, dst)
-            else:
-                wb.SaveAs(dst, FileFormat=EXCEL_FMT[target])
-        finally:
-            wb.Close(SaveChanges=False)
+    try:
+        if target in ("pdf", "xps"):
+            wb.ExportAsFixedFormat(0 if target == "pdf" else 1, dst)
+        elif target == "tsv":
+            tmp_csv = os.path.join(tmp, "out.csv")
+            wb.SaveAs(tmp_csv, FileFormat=EXCEL_FMT["csv"])
+            with open(tmp_csv, encoding="utf-8-sig", newline="") as f:
+                rows = list(csv.reader(f))
+            with open(dst, "w", encoding="utf-8", newline="") as f:
+                csv.writer(f, delimiter="\t").writerows(rows)
+        else:
+            wb.SaveAs(dst, FileFormat=EXCEL_FMT[target])
     finally:
-        app.Quit()
+        wb.Close(SaveChanges=False)
 
 
 def convert_powerpoint(src, dst, target):
-    import win32com.client
-    app = win32com.client.DispatchEx("PowerPoint.Application")
-    try:
+    with OfficeApp("PowerPoint.Application", "POWERPNT.EXE") as app:
         pres = app.Presentations.Open(src, ReadOnly=True, Untitled=False, WithWindow=False)
         try:
-            if target == "png":
-                pres.Export(dst, "png")
-            else:
-                pres.SaveAs(dst, PPT_FMT[target])
+            if target in ("png", "jpg"):
+                out_dir = folder_for(dst, "slides")
+                pres.Export(out_dir, target)
+                return out_dir
+            pres.SaveAs(dst, PPT_FMT[target])
         finally:
             pres.Close()
+
+
+def _flatten(obj, prefix=""):
+    """{'a': {'b': 1}} -> {'a.b': 1}; lists become JSON text."""
+    out = {}
+    for k, v in obj.items():
+        key = f"{prefix}{k}"
+        if isinstance(v, dict):
+            out.update(_flatten(v, key + "."))
+        elif isinstance(v, list):
+            out[key] = json.dumps(v, ensure_ascii=False)
+        else:
+            out[key] = "" if v is None else v
+    return out
+
+
+def _to_records(data):
+    if isinstance(data, dict):
+        lists = [v for v in data.values() if isinstance(v, list)]
+        data = lists[0] if len(lists) == 1 else [data]
+    if not isinstance(data, list) or not all(isinstance(r, dict) for r in data):
+        raise ValueError("Only a list of objects can become a table (CSV/TSV)")
+    return [_flatten(r) for r in data]
+
+
+def convert_data(src, dst, target):
+    ext = norm(_ext(src))
+    text = read_text(src)
+    if ext in ("csv", "tsv"):
+        delim = sniff_delimiter(text, "\t" if ext == "tsv" else ",")
+        rows = list(csv.reader(io.StringIO(text), delimiter=delim))
+        if target in ("csv", "tsv"):
+            data = rows
+        else:
+            header, body = (rows[0], rows[1:]) if rows else ([], [])
+            data = [dict(zip(header, r)) for r in body]
+    elif ext == "json":
+        data = json.loads(text)
+    else:
+        import yaml
+        data = yaml.safe_load(text)
+
+    if target == "json":
+        with open(dst, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2, default=str)
+    elif target == "yaml":
+        import yaml
+        with open(dst, "w", encoding="utf-8") as f:
+            yaml.safe_dump(data, f, allow_unicode=True, sort_keys=False)
+    else:
+        delim = "\t" if target == "tsv" else ","
+        with open(dst, "w", encoding="utf-8-sig" if target == "csv" else "utf-8", newline="") as f:
+            w = csv.writer(f, delimiter=delim)
+            if ext in ("csv", "tsv"):
+                w.writerows(data)
+            else:
+                records = _to_records(data)
+                header = []
+                for r in records:
+                    header += [k for k in r if k not in header]
+                w.writerow(header)
+                w.writerows([[r.get(k, "") for k in header] for r in records])
+
+
+HTML_PAGE = """<!doctype html>
+<html><head><meta charset="utf-8"><title>{title}</title>
+<style>
+body {{ font-family: Calibri, "Segoe UI", Arial, sans-serif; font-size: 11pt; line-height: 1.45;
+       max-width: 46em; margin: 2em auto; padding: 0 1em; color: #222; }}
+pre, code {{ font-family: Consolas, monospace; background: #f4f4f4; }}
+pre {{ padding: .6em; white-space: pre-wrap; }}
+table {{ border-collapse: collapse; }} th, td {{ border: 1px solid #bbb; padding: .3em .6em; }}
+blockquote {{ border-left: 3px solid #ccc; margin-left: 0; padding-left: 1em; color: #555; }}
+.txt {{ white-space: pre-wrap; }}
+</style></head><body>
+{body}
+</body></html>
+"""
+
+
+def text_to_html(src):
+    text = read_text(src)
+    title = html.escape(os.path.splitext(os.path.basename(src))[0])
+    if norm(_ext(src)) == "md":
+        import markdown
+        body = markdown.markdown(text, extensions=["tables", "fenced_code", "sane_lists"])
+    else:
+        body = f'<div class="txt">{html.escape(text)}</div>'
+    return HTML_PAGE.format(title=title, body=body)
+
+
+def convert_text(src, dst, target):
+    page = text_to_html(src)
+    if target == "html":
+        with open(dst, "w", encoding="utf-8") as f:
+            f.write(page)
+        return
+    tmp = tempfile.mkdtemp(prefix="winconverter-")
+    try:
+        tmp_html = os.path.join(tmp, "page.html")
+        with open(tmp_html, "w", encoding="utf-8") as f:
+            f.write(page)
+        word_save(tmp_html, dst, target)
     finally:
-        app.Quit()
-
-
-def output_path(src, target, cat):
-    base = os.path.splitext(src)[0]
-    if cat == "powerpoint" and target == "png":
-        return unique_path(base + " - slides")
-    return unique_path(f"{base}.{target}")
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def convert(src, target):
+    """Convert one file; returns the output path (a file or a folder)."""
     src = os.path.abspath(src)
     target = target.lower()
-    ext = os.path.splitext(src)[1].lstrip(".")
-    cat = category_of(ext)
-    if not cat or target not in targets_for(ext):
+    ext = _ext(src)
+    rows = [r for r in rows_for(ext, target) if engine_available(r[0])]
+    if not rows:
         raise ValueError(f".{ext} -> .{target} is not supported")
-    dst = output_path(src, target, cat)
+    engine, fn_name, _, _ = rows[0]
+    dst = unique_path(f"{os.path.splitext(src)[0]}.{target}")
+    fn = globals()[fn_name]
 
-    if cat == "image":
-        convert_image(src, dst, target)
-    elif cat in ("audio", "video"):
-        convert_media(src, dst, target)
-    else:
-        fn = {"word": convert_word, "excel": convert_excel, "powerpoint": convert_powerpoint}[cat]
+    if engine in OFFICE_ENGINES:
         with OfficeLock():
-            fn(src, dst, target)
+            result = fn(src, dst, target)
+    else:
+        result = fn(src, dst, target)
 
-    if not os.path.exists(dst):
+    out = result or dst
+    if not os.path.exists(out):
         raise RuntimeError("The output file was not created")
-    return dst
+    return out
+
+
+def is_slow(src, target):
+    rows = rows_for(_ext(src), target.lower())
+    return bool(rows) and rows[0][0] in ("ffmpeg",) + OFFICE_ENGINES
 
 
 def main():
@@ -378,14 +696,14 @@ def main():
     target, files = sys.argv[1], sys.argv[2:]
     for src in files:
         name = os.path.basename(src)
-        slow = category_of(os.path.splitext(src)[1].lstrip(".")) not in (None, "image")
-        if slow:
+        if is_slow(src, target):
             notify(f"Converting to {target.upper()}...", name)
         try:
             t0 = time.time()
             dst = convert(src, target)
             log(f"OK   {src} -> {dst} ({time.time() - t0:.1f}s)")
-            notify("Done", f"{name} -> {os.path.basename(dst)}", os.path.dirname(dst))
+            where = dst if os.path.isdir(dst) else os.path.dirname(dst)
+            notify("Done", f"{name} -> {os.path.basename(dst)}", where)
         except Exception as e:
             log(f"FAIL {src} -> {target}: {e}\n{traceback.format_exc()}")
             notify("Conversion failed", f"{name}: {e}", error=True)

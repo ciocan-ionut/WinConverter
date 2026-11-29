@@ -24,12 +24,15 @@ AUMID_KEY = "Software\\Classes\\AppUserModelId\\" + ch.APP_ID
 INSTALL_DIR = ch.DATA_DIR
 ICON = os.path.join(INSTALL_DIR, "icon.ico")
 
-ENGINE_HINT = {
-    "audio": "FFmpeg missing  -> winget install Gyan.FFmpeg",
-    "video": "FFmpeg missing  -> winget install Gyan.FFmpeg",
-    "word": "Microsoft Word not found",
-    "excel": "Microsoft Excel not found",
-    "powerpoint": "Microsoft PowerPoint not found",
+ENGINES = {
+    "pillow": ("images", "pip install Pillow"),
+    "ffmpeg": ("audio, video", "winget install Gyan.FFmpeg"),
+    "word": ("Word documents, Markdown/TXT -> PDF/DOCX", "needs Microsoft Word"),
+    "excel": ("spreadsheets", "needs Microsoft Excel"),
+    "powerpoint": ("presentations", "needs Microsoft PowerPoint"),
+    "pdfium": ("PDF -> images", "pip install pypdfium2"),
+    "python": ("CSV / TSV / JSON", ""),
+    "markdown": ("Markdown -> HTML", "pip install markdown"),
 }
 
 
@@ -100,22 +103,26 @@ def install():
     uninstall_registry()
     set_values(AUMID_KEY, {"DisplayName": ch.APP_NAME, "IconUri": ICON})
 
-    n_ext = n_conv = 0
     print()
-    for cat, (ins, _) in ch.CATEGORIES.items():
-        if not ch.category_available(cat):
-            print(f"  [skip] {cat:<11} {ENGINE_HINT[cat]}")
+    for engine, (what, hint) in ENGINES.items():
+        if ch.engine_available(engine):
+            print(f"  [ ok ] {what}")
+        else:
+            print(f"  [skip] {what:<50} {hint}")
+
+    n_ext = n_conv = 0
+    for ext in ch.all_input_exts():
+        targets = ch.targets_for(ext, available_only=True)
+        if not targets:
             continue
-        for ext in ins:
-            base = f"{ASSOC}\\.{ext}\\shell\\{VERB}"
-            set_values(base, {"MUIVerb": MENU_LABEL, "SubCommands": "", "Icon": ICON})
-            for i, target in enumerate(ch.targets_for(ext)):
-                sub = f"{base}\\shell\\{i:02d}_{target}"
-                set_values(sub, {"MUIVerb": ch.menu_label(ext, target), "MultiSelectModel": "Player"})
-                set_values(sub + "\\command", {"": f'"{pythonw}" "{script}" {target} "%1"'})
-                n_conv += 1
-            n_ext += 1
-        print(f"  [ ok ] {cat:<11} {', '.join(ins)}")
+        base = f"{ASSOC}\\.{ext}\\shell\\{VERB}"
+        set_values(base, {"MUIVerb": MENU_LABEL, "SubCommands": "", "Icon": ICON})
+        for i, target in enumerate(targets):
+            sub = f"{base}\\shell\\{i:02d}_{target}"
+            set_values(sub, {"MUIVerb": ch.menu_label(ext, target), "MultiSelectModel": "Player"})
+            set_values(sub + "\\command", {"": f'"{pythonw}" "{script}" {target} "%1"'})
+            n_conv += 1
+        n_ext += 1
 
     refresh_explorer()
     print(f"\nWinConverter {ch.__version__} installed to {INSTALL_DIR}")

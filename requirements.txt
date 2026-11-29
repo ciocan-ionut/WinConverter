@@ -1,3 +1,6 @@
 Pillow>=11.3
 pillow-heif>=0.18
 pywin32>=306
+pypdfium2>=4.30
+PyYAML>=6.0
+markdown>=3.5

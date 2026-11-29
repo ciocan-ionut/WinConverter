@@ -44,7 +44,7 @@ echo [ok] FFmpeg found
 
 rem --- 3. Python packages --------------------------------------------------
 echo.
-echo Installing Python packages (Pillow, pillow-heif, pywin32)...
+echo Installing Python packages from requirements.txt...
 %PY% -m pip install --user --quiet --disable-pip-version-check -r requirements.txt
 if errorlevel 1 (
     echo Failed to install Python packages.

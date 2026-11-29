@@ -22,15 +22,23 @@ report.docx  →  right-click  →  Convert to → PDF   →  report.pdf
 
 | Category | From | To | Engine |
 |---|---|---|---|
-| Images | png, jpg, jpeg, webp, bmp, gif, tif, tiff, ico, heic, heif, avif | png, jpg, webp, bmp, gif, tiff, ico, avif, pdf | [Pillow](https://python-pillow.org) |
+| Images | png, jpg, jpeg, jfif, webp, bmp, gif, tif, tiff, ico, heic, heif, avif | png, jpg, webp, bmp, gif, tiff, ico, avif, pdf | [Pillow](https://python-pillow.org) |
 | Audio | mp3, wav, flac, ogg, m4a, aac, wma, opus, aiff | mp3, wav, flac, ogg, m4a, opus | [FFmpeg](https://ffmpeg.org) |
 | Video | mp4, mkv, avi, mov, webm, wmv, flv, m4v, 3gp, mpg, mpeg, ts | mp4, mkv, webm, avi, mov, gif, mp3/wav/m4a (audio only) | FFmpeg |
-| Word | docx, doc, odt, rtf | pdf, docx, doc, odt, rtf, txt, html | Microsoft Word |
-| Excel | xlsx, xls, ods, csv | pdf, xlsx, xls, ods, csv | Microsoft Excel |
-| PowerPoint | pptx, ppt, odp | pdf, pptx, ppt, odp, png (one image per slide) | Microsoft PowerPoint |
+| PDF | pdf | png, jpg (one image per page), txt | [pypdfium2](https://github.com/pypdfium2-team/pypdfium2) |
+| Word | docx, doc, odt, rtf | pdf, docx, doc, odt, rtf, txt, html, xps | Microsoft Word |
+| Excel | xlsx, xlsm, xls, ods, csv, tsv | pdf, xlsx, xlsm, xls, ods, csv, tsv, xps | Microsoft Excel |
+| PowerPoint | pptx, ppt, ppsx, odp | pdf, pptx, ppt, ppsx, odp, png/jpg (one image per slide), xps | Microsoft PowerPoint |
+| Data | csv, tsv, json, yaml, yml | json, yaml, csv, tsv | Python, [PyYAML](https://pyyaml.org) |
+| Text | md, markdown, txt | html, pdf, docx | [Markdown](https://python-markdown.github.io), Word for pdf/docx |
 
-Document conversions use your installed Microsoft Office. If Office (or FFmpeg) isn't installed, those
-categories are simply left out of the menu.
+Document conversions use your installed Microsoft Office. If Office, FFmpeg or a Python package is missing,
+only the conversions that need it are left out of the menu.
+
+**Video tip:** converting between MKV, MP4 and MOV copies the video
+and audio as they are instead of re-encoding, so it takes seconds and loses no quality. If the codecs don't
+fit the new container, it falls back to a normal re-encode automatically.
+
 
 ## Install
 
@@ -56,11 +64,13 @@ A log of every conversion is kept in `%LOCALAPPDATA%\WinConverter\log.txt`.
 
 Everything lives in [`winconverter.py`](winconverter.py):
 
-1. Add the extension to the matching `*_IN` list (input) and/or `*_OUT` list (output).
+1. Add the extension to the matching `*_IN` list (input) and/or `*_OUT` list (output). The `CONVERSIONS`
+   table links those lists to an engine and a converter function; one extension can appear in several rows.
 2. If it's a new **output** format, tell the converter how to write it:
    - images: a branch in `convert_image`
    - audio/video: an entry in `AUDIO_ARGS` / `VIDEO_ARGS` (FFmpeg arguments)
    - Office: an entry in `WORD_FMT` / `EXCEL_FMT` / `PPT_FMT` (the Office `SaveAs` format code)
+   - data/text: a branch in `convert_data` / `convert_text`
 3. Run `python tests\smoke_test.py` to check every conversion.
 4. Run `install.bat` again to update the menu.
 
@@ -69,7 +79,8 @@ Everything lives in [`winconverter.py`](winconverter.py):
 `install.py` adds a cascading menu for each supported extension under
 `HKCU\Software\Classes\SystemFileAssociations\.<ext>\shell\WinConverter`. Each item runs
 `pythonw winconverter.py <format> "<file>"`. Images go through Pillow, audio and video through FFmpeg,
-and documents through Office (COM automation, invisible and read-only on the source file).
+PDFs through pypdfium2, and documents through Office (COM automation, invisible and read-only on the
+source file). If Office hangs on a hidden dialog, it is closed after 5 minutes and you get an error.
 
 ## Contributing
 
